@@ -21,6 +21,7 @@
    - `--network [--wait 75]`：裸 HTTP/1.1 空闲连接断流实测探针，量化当前代理节点何时掐断空闲连接；
    - `--test [--test-wait 70]`：升级为 **5 项全链路自检**（二进制协议核验 + CloudCode H2 升级 + Google/Context7 MCP 直通透传 + **512 KB 双路上传防 `bad record MAC` 检测** + 跨断流阈值真实 `PING ACK` 计数与同会话复用断言）；
    - 新增一键双击自检入口 [`一键全面自检.cmd`](一键全面自检.cmd)（默认 70 秒跨 60 秒断流墙实测）。
+4. **`Usage & Speed Monitor` 原生 Sidecar 在线探活**：升级 [`tray/plugins-inspect.mjs`](tray/plugins-inspect.mjs)，自动识别 `Usage & Speed Monitor` 的共享桥接租约、本机监听端口与 CDP 顶栏挂载状态（避免控制台误报「Sidecar 离线」，不泄露任何本地令牌）。
 
 本项目的核心协议排查思路、二进制诊断脚本（[`check_antigravity_http2.py`](check_antigravity_http2.py)）与 Windows 单文件 HTTP/2 保活代理核心（[`Antigravity_H2_KeepAlive.cmd`](Antigravity_H2_KeepAlive.cmd)）源自原作者 **这可是bbt啊**，README 结构与技术说明参考了 [ysjhkmj/Antigravity-H2-KeepAlive](https://github.com/ysjhkmj/Antigravity-H2-KeepAlive)。
 

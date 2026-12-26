@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import http from "node:http";
+import net from "node:net";
+import crypto from "node:crypto";
 
 function readJsonSafe(fp) {
   try {
@@ -32,6 +34,75 @@ function countEntries(dirPath, filterFn) {
   } catch {
     return 0;
   }
+}
+
+function tcpProbe(host, port, timeoutMs = 350) {
+  return new Promise((resolve) => {
+    const p = Number(port);
+    if (!Number.isInteger(p) || p <= 0 || p > 65535) {
+      resolve(false);
+      return;
+    }
+    const sock = net.connect({ host, port: p });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+function readTailUtf8(filePath, maxBytes = 8192) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return "";
+    const st = fs.statSync(filePath);
+    const size = st.size;
+    if (size <= 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, start);
+      return buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function resolveUsageMonitorLeasePath(homeDir) {
+  const explicit = String(process.env.USAGE_MONITOR_BRIDGE_LEASE_FILE || "").trim();
+  if (explicit) return explicit;
+  const geminiBase = String(process.env.ANTIGRAVITY_GEMINI_DIR || "").trim() || path.join(homeDir, ".gemini");
+  const normalized =
+    process.platform === "win32"
+      ? geminiBase.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase()
+      : geminiBase.replace(/\/+$/, "") || "/";
+  const scopeHash = crypto.createHash("sha256").update(normalized || "default").digest("hex").slice(0, 12);
+  return path.join(os.tmpdir(), `antigravity-usage-monitor-lease-${scopeHash}.json`);
+}
+
+function parseLatestListeningPort(logPath) {
+  const tail = readTailUtf8(logPath, 8192);
+  if (!tail) return 0;
+  let port = 0;
+  const re = /\[sidecar\]\s+listening on\s+(?:127\.0\.0\.1|localhost):(\d+)/gi;
+  let m;
+  while ((m = re.exec(tail)) !== null) {
+    const p = Number(m[1]);
+    if (Number.isInteger(p) && p > 0 && p <= 65535) port = p;
+  }
+  return port;
 }
 
 function httpGetJson(urlStr, timeoutMs = 600) {
@@ -151,6 +222,42 @@ async function inspectSidecarRuntime(dirName, pluginDir, sidecarDataRoot, plugin
     } catch {}
   }
 
+  // 2.5 Check usage-monitor shared bridge lease & sidecar listening port
+  let usageMonitorLease = null;
+  if (!online && dirName === "usage-monitor") {
+    const leasePath = resolveUsageMonitorLeasePath(os.homedir());
+    const lease =
+      readJsonSafe(leasePath) ||
+      readJsonSafe(path.join(sidecarDataDir, "panel", "data", "window-bridge-lease.json"));
+    const logPort = parseLatestListeningPort(latestLog);
+    const leasePid = lease && Number.isInteger(Number(lease.pid)) ? Number(lease.pid) : 0;
+    const bridgePort = lease && Number.isInteger(Number(lease.bridgePort)) ? Number(lease.bridgePort) : 0;
+    const pidAlive = leasePid > 0 && isPidAlive(leasePid);
+    const sidecarPortOpen = logPort > 0 ? await tcpProbe("127.0.0.1", logPort) : false;
+    const bridgePortOpen = bridgePort > 0 ? await tcpProbe("127.0.0.1", bridgePort) : false;
+
+    if ((pidAlive && (sidecarPortOpen || bridgePortOpen)) || sidecarPortOpen) {
+      online = true;
+      pid = pidAlive ? leasePid : 0;
+      port = sidecarPortOpen ? logPort : bridgePort;
+      runtimeNote =
+        port > 0 && pid > 0
+          ? `Sidecar 在线 :${port} (PID ${pid})`
+          : port > 0
+            ? `Sidecar 在线 :${port}`
+            : `Sidecar 在线 (PID ${pid})`;
+      if (lease) {
+        usageMonitorLease = {
+          syncState: String(lease.syncState || ""),
+          role: String(lease.role || ""),
+          aliveCount: Number(lease.aliveCount || 0),
+          targets: Number(lease.targets || 0),
+          bridgePort: bridgePortOpen ? bridgePort : 0,
+        };
+      }
+    }
+  }
+
   // 3. Fallback hint if sidecar.log was modified recently while IDE runs
   if (!online && logs.length > 0) {
     const ageMin = Math.round((Date.now() - logs[0].mtimeMs) / 60000);
@@ -168,6 +275,7 @@ async function inspectSidecarRuntime(dirName, pluginDir, sidecarDataRoot, plugin
     runtimeNote,
     sidecarDataDir: fs.existsSync(sidecarDataDir) ? sidecarDataDir : "",
     pluginDataDir: fs.existsSync(pluginDataDir) ? pluginDataDir : "",
+    usageMonitorLease,
   };
 }
 
@@ -228,6 +336,17 @@ async function scanPlugins() {
           skinEnabled,
           cliPath: fs.existsSync(cliPath) ? cliPath : "",
         };
+      } else if (dirName === "usage-monitor") {
+        const um = sidecar && sidecar.usageMonitorLease;
+        if (sidecar && sidecar.online && um) {
+          const bridgeTag = um.bridgePort > 0 ? ` · 桥接 :${um.bridgePort}` : "";
+          const targetTag = um.targets > 0 ? ` · 顶栏挂载 ${um.aliveCount}/${um.targets}` : "";
+          const roleTag = um.role ? ` · 模式: ${um.role}` : "";
+          extraNote = `CDP 状态: ${um.syncState || "active"}${targetTag}${bridgeTag}${roleTag}`;
+          if (um.targets > 0 && um.aliveCount === 0) {
+            warningNote = "Usage Monitor Sidecar 在线，但 CDP 顶栏胶囊未挂载（请确认带 --remote-debugging-port=0 启动）";
+          }
+        }
       } else if (dirName === "agy-powertools") {
         const ptSettings = readJsonSafe(path.join(pluginDataRoot, "agy-powertools", "settings.json")) || {};
         const proxyEnabled = Boolean(ptSettings.proxyEnabled);
