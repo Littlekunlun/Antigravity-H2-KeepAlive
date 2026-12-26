@@ -3,7 +3,9 @@
     [switch]$NoAutoLaunch,
     [switch]$OpenPanel,
     [switch]$InstallShortcutsOnly,
-    [string]$InstanceSuffix = ''
+    [string]$InstanceSuffix = '',
+    [string]$WatchProcessName = 'Antigravity',
+    [int]$AutoExitGraceSec = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -172,6 +174,8 @@ $script:Config = [ordered]@{
     upstream          = 'auto'
     theme             = 'light-sky'
     injectUpstreamEnv = $true
+    autoExitWithAgy   = $true
+    autoExitGraceSec  = 10
 }
 if ($savedSettings) {
     if ($savedSettings.port -and [int]$savedSettings.port -ge 1024 -and [int]$savedSettings.port -le 65535) {
@@ -189,6 +193,15 @@ if ($savedSettings) {
     if ($null -ne $savedSettings.PSObject.Properties['injectUpstreamEnv']) {
         $script:Config.injectUpstreamEnv = [bool]$savedSettings.injectUpstreamEnv
     }
+    if ($null -ne $savedSettings.PSObject.Properties['autoExitWithAgy']) {
+        $script:Config.autoExitWithAgy = [bool]$savedSettings.autoExitWithAgy
+    }
+    if ($savedSettings.autoExitGraceSec -and [int]$savedSettings.autoExitGraceSec -ge 3 -and [int]$savedSettings.autoExitGraceSec -le 300) {
+        $script:Config.autoExitGraceSec = [int]$savedSettings.autoExitGraceSec
+    }
+}
+if ($AutoExitGraceSec -ge 2 -and $AutoExitGraceSec -le 300) {
+    $script:Config.autoExitGraceSec = $AutoExitGraceSec
 }
 if ($Port -gt 0) {
     $script:Config.port = $Port
@@ -391,75 +404,83 @@ function Launch-AntigravityWithKeepAlive {
         return $false
     }
 
-    $running = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
-    if ($running.Count -gt 0) {
-        if (-not $ForceRestart) {
-            $ans = [System.Windows.Forms.MessageBox]::Show(
-                "检测到 Antigravity 已在运行（重新拉起才会注入保活代理环境变量）。`n`n是否立即关闭并重启 Antigravity？",
-                'Antigravity HTTP/2 保活控制台',
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Question
-            )
-            if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
-                return $false
+    $script:LaunchingAgy = $true
+    $script:AgyMissingSinceUtc = $null
+    try {
+        $running = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+        if ($running.Count -gt 0) {
+            if (-not $ForceRestart) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    "检测到 Antigravity 已在运行（重新拉起才会注入保活代理环境变量）。`n`n是否立即关闭并重启 Antigravity？",
+                    'Antigravity HTTP/2 保活控制台',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Question
+                )
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
+                    return $false
+                }
+            }
+            foreach ($p in $running) {
+                try { $p.CloseMainWindow() | Out-Null } catch {}
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(3)
+            while ([DateTime]::UtcNow -lt $deadline) {
+                if (@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 200
+            }
+            if (@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count -gt 0) {
+                & taskkill.exe /F /IM Antigravity.exe /T *> $null
+                Start-Sleep -Milliseconds 1200
             }
         }
-        foreach ($p in $running) {
-            try { $p.CloseMainWindow() | Out-Null } catch {}
-        }
-        $deadline = [DateTime]::UtcNow.AddSeconds(3)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            if (@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count -eq 0) { break }
-            Start-Sleep -Milliseconds 200
-        }
-        if (@(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count -gt 0) {
-            & taskkill.exe /F /IM Antigravity.exe /T *> $null
-            Start-Sleep -Milliseconds 1200
-        }
-    }
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $AgyExe
-    $psi.Arguments = '--remote-debugging-port=0'
-    $psi.UseShellExecute = $false
-    $psi.WorkingDirectory = Split-Path -Parent $AgyExe
-    $psi.EnvironmentVariables['AGY_LLM_GATEWAY_PROXY_URL'] = "http://127.0.0.1:$TargetPort"
-    $psi.EnvironmentVariables['AGY_LLM_GATEWAY_CA_CERT'] = $CaCert
-    $psi.EnvironmentVariables['AGY_CA_CERT'] = $CaCert
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $AgyExe
+        $psi.Arguments = '--remote-debugging-port=0'
+        $psi.UseShellExecute = $false
+        $psi.WorkingDirectory = Split-Path -Parent $AgyExe
+        $psi.EnvironmentVariables['AGY_LLM_GATEWAY_PROXY_URL'] = "http://127.0.0.1:$TargetPort"
+        $psi.EnvironmentVariables['AGY_LLM_GATEWAY_CA_CERT'] = $CaCert
+        $psi.EnvironmentVariables['AGY_CA_CERT'] = $CaCert
 
-    $upEnv = Resolve-EffectiveUpstreamForIdeEnv -SelfPort $TargetPort
-    $injectedUpUrl = ''
-    if ($upEnv) {
-        $bypass = Merge-NoProxyBypassList -ExistingValue $psi.EnvironmentVariables['NO_PROXY']
-        $psi.EnvironmentVariables['NO_PROXY'] = $bypass
-        $psi.EnvironmentVariables['no_proxy'] = $bypass
-        $psi.EnvironmentVariables['ALL_PROXY'] = $upEnv.Url
-        $psi.EnvironmentVariables['all_proxy'] = $upEnv.Url
-        if ($upEnv.Scheme -eq 'http') {
-            $psi.EnvironmentVariables['HTTP_PROXY'] = $upEnv.Url
-            $psi.EnvironmentVariables['HTTPS_PROXY'] = $upEnv.Url
-            $psi.EnvironmentVariables['http_proxy'] = $upEnv.Url
-            $psi.EnvironmentVariables['https_proxy'] = $upEnv.Url
+        $upEnv = Resolve-EffectiveUpstreamForIdeEnv -SelfPort $TargetPort
+        $injectedUpUrl = ''
+        if ($upEnv) {
+            $bypass = Merge-NoProxyBypassList -ExistingValue $psi.EnvironmentVariables['NO_PROXY']
+            $psi.EnvironmentVariables['NO_PROXY'] = $bypass
+            $psi.EnvironmentVariables['no_proxy'] = $bypass
+            $psi.EnvironmentVariables['ALL_PROXY'] = $upEnv.Url
+            $psi.EnvironmentVariables['all_proxy'] = $upEnv.Url
+            if ($upEnv.Scheme -eq 'http') {
+                $psi.EnvironmentVariables['HTTP_PROXY'] = $upEnv.Url
+                $psi.EnvironmentVariables['HTTPS_PROXY'] = $upEnv.Url
+                $psi.EnvironmentVariables['http_proxy'] = $upEnv.Url
+                $psi.EnvironmentVariables['https_proxy'] = $upEnv.Url
+            }
+            $injectedUpUrl = $upEnv.Url
         }
-        $injectedUpUrl = $upEnv.Url
-    }
 
-    if ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
-        $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+        if ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
+            $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+        }
+        $startedProc = [System.Diagnostics.Process]::Start($psi)
+        if ($startedProc) {
+            $script:HasObservedAgyRunning = $true
+            $script:AgyMissingSinceUtc = $null
+            $script:ManagedAgyPid = $startedProc.Id
+            $script:ManagedLaunchUtc = [DateTime]::UtcNow
+            $script:ManagedUpstreamEnvUrl = $injectedUpUrl
+            Write-JsonFileSafe -FilePath $script:SessionPath -Obj @{
+                agyPid            = $startedProc.Id
+                launchedAtUtc     = $script:ManagedLaunchUtc.ToString('o')
+                proxyPort         = $TargetPort
+                upstreamEnvUrl    = $injectedUpUrl
+            } | Out-Null
+        }
+        return $true
+    } finally {
+        $script:LaunchingAgy = $false
     }
-    $startedProc = [System.Diagnostics.Process]::Start($psi)
-    if ($startedProc) {
-        $script:ManagedAgyPid = $startedProc.Id
-        $script:ManagedLaunchUtc = [DateTime]::UtcNow
-        $script:ManagedUpstreamEnvUrl = $injectedUpUrl
-        Write-JsonFileSafe -FilePath $script:SessionPath -Obj @{
-            agyPid            = $startedProc.Id
-            launchedAtUtc     = $script:ManagedLaunchUtc.ToString('o')
-            proxyPort         = $TargetPort
-            upstreamEnvUrl    = $injectedUpUrl
-        } | Out-Null
-    }
-    return $true
 }
 
 $script:AgyExe = Find-AntigravityExe
@@ -629,7 +650,7 @@ foreach ($name in @(
     'StatGatewayValue', 'StatGatewaySub', 'StatOriginSub',
     'InputPort', 'InputPingSec', 'InputUpstream',
     'BtnPing10', 'BtnPing15', 'BtnPing20', 'BtnUpAuto', 'BtnUp7897', 'BtnUpDirect', 'BtnSaveApply',
-    'ChkInjectUpstreamEnv', 'ChkAutoStartTray', 'BtnCreateShortcuts', 'BtnOpenDataDir', 'BtnOpenScriptDir',
+    'ChkInjectUpstreamEnv', 'ChkAutoExitWithAgy', 'ChkAutoStartTray', 'BtnCreateShortcuts', 'BtnOpenDataDir', 'BtnOpenScriptDir',
     'TxtPluginSummary', 'InputPluginSearch', 'BtnRefreshPlugins', 'BtnOpenPluginsDir', 'BtnOpenPluginDataDir',
     'PluginToastBorder', 'PluginToastText', 'PluginsListHost',
     'BtnLogFilterAll', 'BtnLogFilterPing', 'BtnLogFilterReq', 'BtnLogFilterErr',
@@ -1614,10 +1635,14 @@ function Set-TrayStatus {
 
 # --- Event Wiring ---
 $script:UiReady = $false
+$script:HasObservedAgyRunning = $false
+$script:AgyMissingSinceUtc = $null
+$script:LaunchingAgy = $false
 $ui.InputPort.Text = [string]$script:Config.port
 $ui.InputPingSec.Text = [string]$script:Config.pingSec
 $ui.InputUpstream.Text = [string]$script:Config.upstream
 $ui.ChkInjectUpstreamEnv.IsChecked = [bool]$script:Config.injectUpstreamEnv
+$ui.ChkAutoExitWithAgy.IsChecked = [bool]$script:Config.autoExitWithAgy
 $ui.ChkAutoStartTray.IsChecked = (Test-AutoStartEnabled)
 $script:UiReady = $true
 
@@ -1784,6 +1809,21 @@ $onToggleInjectUpstreamEnv = {
 $ui.ChkInjectUpstreamEnv.add_Checked($onToggleInjectUpstreamEnv)
 $ui.ChkInjectUpstreamEnv.add_Unchecked($onToggleInjectUpstreamEnv)
 
+$onToggleAutoExitWithAgy = {
+    if (-not $script:UiReady) { return }
+    $checked = [bool]$ui.ChkAutoExitWithAgy.IsChecked
+    $script:Config.autoExitWithAgy = $checked
+    $script:AgyMissingSinceUtc = $null
+    Write-JsonFileSafe -FilePath $script:SettingsPath -Obj $script:Config | Out-Null
+    if ($checked) {
+        Show-HeroToast -Message "已开启：关闭 Antigravity 并缓冲 $($script:Config.autoExitGraceSec) 秒后自动退出保活代理" -Kind 'ok'
+    } else {
+        Show-HeroToast -Message '已关闭：关闭 Antigravity 后保活代理将继续驻留托盘' -Kind 'info'
+    }
+}
+$ui.ChkAutoExitWithAgy.add_Checked($onToggleAutoExitWithAgy)
+$ui.ChkAutoExitWithAgy.add_Unchecked($onToggleAutoExitWithAgy)
+
 $onToggleAutoStart = {
     if (-not $script:UiReady) { return }
     $checked = [bool]$ui.ChkAutoStartTray.IsChecked
@@ -1867,13 +1907,48 @@ $script:ItemRestartProxy.add_Click({
         $script:NotifyIcon.ShowBalloonTip(3000, 'Antigravity H2 保活', '代理重启失败，请打开控制台查看日志。', [System.Windows.Forms.ToolTipIcon]::Error)
     }
 })
-$script:ItemExit.add_Click({
+function Invoke-GracefulTrayExit {
+    if ($script:ShuttingDown) { return }
     $script:ShuttingDown = $true
     if ($script:Timer) { $script:Timer.Stop() }
     Stop-ProxyProcess
-    $script:NotifyIcon.Visible = $false
-    $script:Window.Close()
-    $script:WpfApp.Shutdown()
+    if ($script:NotifyIcon) { $script:NotifyIcon.Visible = $false }
+    try { $script:Window.Close() } catch {}
+    try { $script:WpfApp.Shutdown() } catch {}
+}
+
+function Update-AutoExitWatch {
+    if ($script:ShuttingDown) { return }
+    $watchName = if ($WatchProcessName) { $WatchProcessName } else { 'Antigravity' }
+    $procs = @(Get-Process -Name $watchName -ErrorAction SilentlyContinue)
+    if ($procs.Count -gt 0) {
+        $script:HasObservedAgyRunning = $true
+        $script:AgyMissingSinceUtc = $null
+        return
+    }
+    if ($script:LaunchingAgy -or -not $script:HasObservedAgyRunning -or -not [bool]$script:Config.autoExitWithAgy) {
+        $script:AgyMissingSinceUtc = $null
+        return
+    }
+    $nowUtc = [DateTime]::UtcNow
+    if ($null -eq $script:AgyMissingSinceUtc) {
+        $script:AgyMissingSinceUtc = $nowUtc
+    }
+    $graceSec = [Math]::Max(2, [int]$script:Config.autoExitGraceSec)
+    $elapsed = ($nowUtc - $script:AgyMissingSinceUtc).TotalSeconds
+    $remain = [Math]::Ceiling($graceSec - $elapsed)
+    if ($remain -le 0) {
+        Invoke-GracefulTrayExit
+        return
+    }
+    Set-TrayStatus -StatusText "状态：IDE 已关闭（${remain}s 后自动退出）" -TooltipText "Antigravity 已关闭，${remain}s 后自动退出保活..."
+    if ($ui.HeroAgyStatus) {
+        $ui.HeroAgyStatus.Text = "Antigravity 客户端：已关闭（${remain} 秒后自动退出保活代理...）"
+    }
+}
+
+$script:ItemExit.add_Click({
+    Invoke-GracefulTrayExit
 })
 
 # Main UI DispatcherTimer (350ms fast IPC + async child polling, ~1s status/log update)
@@ -1924,13 +1999,16 @@ $script:Timer.add_Tick({
         Start-PluginsScan
     }
 
-    # 4. Periodic UI status / logs update
+    # 4. Periodic UI status / logs update & auto-exit watcher
     $shouldPollStatus = if ($script:Window.IsVisible) { ($script:TickCount % 3 -eq 0) } else { ($script:TickCount % 6 -eq 0) }
     if ($shouldPollStatus) {
         Refresh-AllStatus
         if ($script:Window.IsVisible -and $script:ActiveTab -eq 'logs') {
             Refresh-LogViewer
         }
+    }
+    if ($shouldPollStatus -or ($null -ne $script:AgyMissingSinceUtc -and ($script:TickCount % 3 -eq 0))) {
+        Update-AutoExitWatch
     }
 })
 
@@ -1939,6 +2017,7 @@ Apply-Theme -ThemeId ([string]$script:Config.theme) -Initial
 $startRes = Start-ProxyProcess
 Update-UpstreamProbe
 Refresh-AllStatus
+Update-AutoExitWatch
 $script:Timer.Start()
 
 if (-not $startRes.Ok) {
