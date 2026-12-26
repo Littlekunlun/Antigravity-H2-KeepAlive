@@ -1234,7 +1234,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
   server.requestTimeout = 0;
   server.headersTimeout = 0;
 
-  return { server, h2Pool };
+  return { server, h2Pool, getH2Session };
 }
 
 // ======================== 自动查找 Antigravity.exe ========================
@@ -1701,7 +1701,7 @@ async function main() {
     process.exit(0);
   }
 
-  const { server } = createKeepAliveProxy(opts, certs, upstreamProxy);
+  const { server, getH2Session } = createKeepAliveProxy(opts, certs, upstreamProxy);
   await new Promise((resolve, reject) => {
     server.once("error", (err) => {
       if (err.code === "EADDRINUSE") {
@@ -1714,6 +1714,11 @@ async function main() {
   });
 
   console.log(`[${nowStr()}] 本地保活代理已监听 http://${LISTEN_HOST}:${opts.port}`);
+
+  // 后台异步预热 CloudCode HTTP/2 连接池，缩短 Antigravity 冷启动首个 loadCodeAssist 握手耗时，降低 10s startup_wait_timeout 概率
+  if (opts.mitmHosts.has("daily-cloudcode-pa.googleapis.com")) {
+    getH2Session("daily-cloudcode-pa.googleapis.com", 443).catch(() => {});
+  }
 
   if (!opts.noLaunch) {
     let agyExe = findAntigravityExe();

@@ -529,9 +529,9 @@
                           ToolTip="仅在检测到已启用的 HTTP 上游代理且 TCP 连通时注入；会自动跳过 18765 网关并保留 localhost/127.0.0.1/::1 直连。TUN 模式或直连模式自动不注入。"/>
 
                 <CheckBox x:Name="ChkAutoExitWithAgy"
-                          Content="关闭 Antigravity 后自动退出保活代理（缓冲 10 秒防重启/更新误杀，仅在检测到 IDE 曾运行后生效）"
+                          Content="关闭 Antigravity 后自动退出保活代理（缓冲 10 秒，自动识别更新器防误伤）"
                           FontSize="12.5" Margin="0,0,0,10"
-                          ToolTip="检测到所有 Antigravity 进程完全退出并持续 10 秒后，自动停止后台保活代理并退出托盘；若期间正在重开/更新 IDE，或单独打开控制面板未启动过 IDE，则不会误退。"/>
+                          ToolTip="检测到所有 Antigravity 进程完全退出并持续 10 秒后，自动停止后台保活代理并退出托盘；若期间检测到客户端更新器运行、正在重开 IDE，或单独打开控制面板未启动过 IDE，均自动暂停不误退。"/>
 
                 <Grid>
                   <Grid.ColumnDefinitions>

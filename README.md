@@ -22,7 +22,7 @@
    - `--test [--test-wait 70]`：升级为 **5 项全链路自检**（二进制协议核验 + CloudCode H2 升级 + Google/Context7 MCP 直通透传 + **512 KB 双路上传防 `bad record MAC` 检测** + 跨断流阈值真实 `PING ACK` 计数与同会话复用断言）；
    - 新增一键双击自检入口 [`一键全面自检.cmd`](一键全面自检.cmd)（默认 70 秒跨 60 秒断流墙实测）。
 4. **`Usage & Speed Monitor` 原生 Sidecar 在线探活**：升级 [`tray/plugins-inspect.mjs`](tray/plugins-inspect.mjs)，自动识别 `Usage & Speed Monitor` 的共享桥接租约、本机监听端口与 CDP 顶栏挂载状态（避免控制台误报「Sidecar 离线」，不泄露任何本地令牌）。
-5. **关闭 Antigravity 自动跟随退出保活**：在控制面板「概览与启动」新增 **「关闭 Antigravity 后自动退出保活代理」** 开关（默认开启，内置 **10 秒防重启/更新缓冲**，仅在检测到 IDE 实际运行过后再退出时触发；单独打开控制面板或重开 IDE 期间绝不误退），彻底告别手动关闭托盘。
+5. **关闭 Antigravity 自动跟随退出 + 更新器防误伤 + 冷启动 H2 预热**：在控制面板「概览与启动」新增 **「关闭 Antigravity 后自动退出保活代理」** 开关（默认开启，内置 **10 秒缓冲**；检测到 `antigravity-updater\installer.exe` / `Antigravity-x64` 等更新器进程时自动冻结退出倒计时直至更新完成；代理监听就绪后后台异步预热 CloudCode H2 连接，降低高延迟时段冷启动触发 10s `startup_wait_timeout` 的概率）。
 
 本项目的核心协议排查思路、二进制诊断脚本（[`check_antigravity_http2.py`](check_antigravity_http2.py)）与 Windows 单文件 HTTP/2 保活代理核心（[`Antigravity_H2_KeepAlive.cmd`](Antigravity_H2_KeepAlive.cmd)）源自原作者 **这可是bbt啊**，README 结构与技术说明参考了 [ysjhkmj/Antigravity-H2-KeepAlive](https://github.com/ysjhkmj/Antigravity-H2-KeepAlive)。
 

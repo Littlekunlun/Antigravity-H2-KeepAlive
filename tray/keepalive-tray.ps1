@@ -5,6 +5,7 @@
     [switch]$InstallShortcutsOnly,
     [string]$InstanceSuffix = '',
     [string]$WatchProcessName = 'Antigravity',
+    [string]$WatchUpdaterProcessName = '',
     [int]$AutoExitGraceSec = 0
 )
 
@@ -1917,6 +1918,33 @@ function Invoke-GracefulTrayExit {
     try { $script:WpfApp.Shutdown() } catch {}
 }
 
+function Test-AntigravityUpdaterRunning {
+    if ($WatchUpdaterProcessName) {
+        if (@(Get-Process -Name $WatchUpdaterProcessName -ErrorAction SilentlyContinue).Count -gt 0) {
+            return $true
+        }
+    }
+    $directNames = @('Antigravity-x64', 'AntigravitySetup', 'Uninstall Antigravity')
+    foreach ($dn in $directNames) {
+        if (@(Get-Process -Name $dn -ErrorAction SilentlyContinue).Count -gt 0) {
+            return $true
+        }
+    }
+    $pathCheckedNames = @('installer', 'Au_', 'elevate')
+    foreach ($pn in $pathCheckedNames) {
+        $cand = @(Get-Process -Name $pn -ErrorAction SilentlyContinue)
+        foreach ($p in $cand) {
+            try {
+                $exePath = [string]$p.Path
+                if ($exePath -and ($exePath -match 'antigravity-updater' -or $exePath -match '\\antigravity\\')) {
+                    return $true
+                }
+            } catch {}
+        }
+    }
+    return $false
+}
+
 function Update-AutoExitWatch {
     if ($script:ShuttingDown) { return }
     $watchName = if ($WatchProcessName) { $WatchProcessName } else { 'Antigravity' }
@@ -1928,6 +1956,14 @@ function Update-AutoExitWatch {
     }
     if ($script:LaunchingAgy -or -not $script:HasObservedAgyRunning -or -not [bool]$script:Config.autoExitWithAgy) {
         $script:AgyMissingSinceUtc = $null
+        return
+    }
+    if (Test-AntigravityUpdaterRunning) {
+        $script:AgyMissingSinceUtc = $null
+        Set-TrayStatus -StatusText '状态：客户端更新中（暂停自动退出）' -TooltipText '检测到 Antigravity 正在更新，已暂停自动退出...'
+        if ($ui.HeroAgyStatus) {
+            $ui.HeroAgyStatus.Text = 'Antigravity 客户端：正在安装更新（保活代理保持待命，更新后无缝续接）'
+        }
         return
     }
     $nowUtc = [DateTime]::UtcNow
