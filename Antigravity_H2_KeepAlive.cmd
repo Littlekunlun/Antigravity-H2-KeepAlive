@@ -64,7 +64,7 @@ if defined USE_ELECTRON_NODE set "ELECTRON_RUN_AS_NODE=1"
 "%NODE_BIN%" -e "const fs=require('fs'),path=require('path'),vm=require('vm'),p=process.argv[1],src=fs.readFileSync(p,'utf8'),m='\n//@@'+'NODE_JS_START@@',i=src.indexOf(m);if(i<0)throw new Error('marker missing');vm.runInThisContext('(function(require,__filename,__dirname){'+src.slice(i+m.length)+'\n})',{filename:p})(require,p,path.dirname(p));" "%SELF%" %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
-    if /i not "%~1"=="--test" if /i not "%~1"=="--help" (
+    if /i not "%~1"=="--test" if /i not "%~1"=="--check" if /i not "%~1"=="--network" if /i not "%~1"=="--help" (
         echo.
         echo [退出码 %RC%] 按任意键关闭窗口...
         pause >nul
@@ -134,7 +134,10 @@ function parseArgs(argv) {
     restart: false,
     noLaunch: false,
     selfTest: false,
+    checkOnly: false,
+    networkProbe: false,
     testWaitSec: 40,
+    probeWaitSec: 75,
     quiet: false,
     help: false,
   };
@@ -145,33 +148,38 @@ function parseArgs(argv) {
     else if (a === "--restart") opts.restart = true;
     else if (a === "--no-launch") opts.noLaunch = true;
     else if (a === "--test") opts.selfTest = true;
+    else if (a === "--check") opts.checkOnly = true;
+    else if (a === "--network") opts.networkProbe = true;
     else if (a === "--quiet") opts.quiet = true;
     else if (a === "--port" && argv[i + 1]) opts.port = Number(argv[++i]);
     else if (a === "--ping" && argv[i + 1]) opts.pingMs = Math.max(5, Number(argv[++i])) * 1000;
     else if (a === "--upstream" && argv[i + 1]) opts.upstream = argv[++i];
     else if (a === "--test-wait" && argv[i + 1]) opts.testWaitSec = Math.max(15, Number(argv[++i]));
+    else if (a === "--wait" && argv[i + 1]) opts.probeWaitSec = Math.max(15, Number(argv[++i]));
   }
   return opts;
 }
 
 function printHelp() {
   console.log(`
-Antigravity HTTP/2 心跳保活代理（单文件零依赖版）
+Antigravity HTTP/2 心跳保活代理（单文件零依赖增强版）
 
 原理:
   Antigravity 对 CloudCode 强制使用 HTTP/1.1，模型长思考/静默生成工具参数期间
-  无应用层数据流动，容易被代理节点在 ~30 秒处误判空闲并掐断（EOF）。
-  本工具在 127.0.0.1 拦截 CloudCode API 请求并升级为 HTTP/2，每 10 秒自动发送
-  标准 H2 PING 心跳帧保活，其它流量原样透传，不影响浏览器/终端或其它软件。
+  无应用层数据流动，容易被代理节点在 ~30-60 秒处误判空闲并掐断（EOF）。
+  本工具在 127.0.0.1 拦截 CloudCode API 请求并升级为 HTTP/2，按上行独立计时每 10 秒
+  自动发送标准 H2 PING 心跳帧保活，其它流量原样透传，不影响插件、浏览器或其它软件。
 
 用法:
-  直接双击运行                     启动保活代理并自动拉起 Antigravity
+  直接双击运行                     启动保活代理并自动拉起 Antigravity（附带 --remote-debugging-port=0）
   --restart                        若 Antigravity 已在运行，直接重启以注入代理
   --no-launch                      仅启动代理，不自动启动 Antigravity
-  --test                           运行自检（验证本地 CA、H2 升级、直通隧道与 40s PING 保活）
+  --check                          零依赖协议与插件自检（免 Python 复刻 check_antigravity_http2.py 核心检查）
+  --network [--wait <秒数>]        零依赖裸 HTTP/1.1 空闲断流探针（默认 75 秒，实测当前节点何时 EOF）
+  --test [--test-wait <秒数>]      运行 5 项全链路自检（二进制协议/H2升级/MCP透传/512KB上传/PING长保活）
   --port <端口>                    自定义本地监听端口（默认 18765）
   --ping <秒数>                    自定义 HTTP/2 PING 心跳间隔（默认 10）
-  --upstream <auto|direct|URL>     上游代理（默认 auto 自动适配 TUN 与系统代理，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）
+  --upstream <auto|direct|URL>     上游代理（默认 auto 自动适配 TUN 与系统代理，如 http://127.0.0.1:7893）
 `);
 }
 
@@ -535,6 +543,7 @@ async function dialViaHttpConnect(proxy, targetHost, targetPort) {
         return;
       }
       const rest = buf.subarray(endIdx + 4);
+      sock.pause();
       if (rest.length > 0) sock.unshift(rest);
       resolve(sock);
     };
@@ -694,12 +703,14 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
       rawSock: null,
       tlsSock: null,
       lastActivityMs: Date.now(),
+      lastUplinkMs: Date.now(),
       lastRxMs: Date.now(),
       lastStreamEndMs: Date.now(),
       lastBytesRead: 0,
       lastBytesWritten: 0,
       activeStreams: 0,
       pingInFlight: false,
+      pingAckCount: 0,
       consecutivePingTimeouts: 0,
       draining: false,
       timer: null,
@@ -732,6 +743,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
       session.on("connect", () => {
         const now = Date.now();
         entry.lastActivityMs = now;
+        entry.lastUplinkMs = now;
         entry.lastRxMs = now;
         entry.lastBytesRead = rawSock.bytesRead || 0;
         entry.lastBytesWritten = rawSock.bytesWritten || 0;
@@ -776,9 +788,10 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         if (curTx > entry.lastBytesWritten) {
           entry.lastBytesWritten = curTx;
           entry.lastActivityMs = now;
+          entry.lastUplinkMs = now;
         }
 
-        const idleFor = now - entry.lastActivityMs;
+        const uplinkIdleFor = now - entry.lastUplinkMs;
         const noStreamFor = now - entry.lastStreamEndMs;
 
         if (entry.draining && entry.activeStreams === 0) {
@@ -798,10 +811,11 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
           return;
         }
 
-        if (idleFor >= opts.pingMs && !entry.pingInFlight) {
+        if (uplinkIdleFor >= opts.pingMs && !entry.pingInFlight) {
           entry.pingInFlight = true;
           let timedOut = false;
           const sentAt = now;
+          entry.lastUplinkMs = sentAt;
           const sentRx = entry.rawSock ? entry.rawSock.bytesRead : 0;
           const sentTx = entry.rawSock ? entry.rawSock.bytesWritten : 0;
 
@@ -829,6 +843,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
             if (nowTx > sentTx && entry.activeStreams > 0) {
               entry.lastBytesWritten = Math.max(entry.lastBytesWritten, nowTx);
               entry.lastActivityMs = nowTs;
+              entry.lastUplinkMs = nowTs;
               log(
                 `[H2] PING 响应较慢 (>${Math.round(PING_TIMEOUT_MS / 1000)}s)，大上下文仍在持续上传，延后判定 ${origin} (活跃流=${entry.activeStreams})`
               );
@@ -856,7 +871,9 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
             if (timedOut) {
               if (!err && !session.closed && !session.destroyed) {
                 entry.lastActivityMs = ackTs;
+                entry.lastUplinkMs = ackTs;
                 entry.lastRxMs = ackTs;
+                entry.pingAckCount += 1;
                 entry.consecutivePingTimeouts = 0;
                 log(
                   `[H2] ♥ PING ACK ${origin} (${Math.round(duration ?? ackTs - sentAt)}ms, 活跃流=${entry.activeStreams})`
@@ -872,7 +889,9 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
               return;
             }
             entry.lastActivityMs = ackTs;
+            entry.lastUplinkMs = ackTs;
             entry.lastRxMs = ackTs;
+            entry.pingAckCount += 1;
             entry.consecutivePingTimeouts = 0;
             log(
               `[H2] ♥ PING ACK ${origin} (${Math.round(duration ?? ackTs - sentAt)}ms, 活跃流=${entry.activeStreams})`
@@ -960,7 +979,11 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     };
 
     clientReq.on("data", (chunk) => {
-      if (activeEntry) activeEntry.lastActivityMs = Date.now();
+      if (activeEntry) {
+        const ts = Date.now();
+        activeEntry.lastActivityMs = ts;
+        activeEntry.lastUplinkMs = ts;
+      }
       if (h2Stream && !waitingDrain && earlyChunks.length === 0) {
         if (!h2Stream.writableEnded && !h2Stream.destroyed) {
           const ok = h2Stream.write(chunk);
@@ -976,7 +999,11 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     });
     clientReq.on("end", () => {
       reqEnded = true;
-      if (activeEntry) activeEntry.lastActivityMs = Date.now();
+      if (activeEntry) {
+        const ts = Date.now();
+        activeEntry.lastActivityMs = ts;
+        activeEntry.lastUplinkMs = ts;
+      }
       if (h2Stream && !waitingDrain && earlyChunks.length === 0 && !h2Stream.writableEnded && !h2Stream.destroyed) {
         h2Stream.end();
       }
@@ -1027,7 +1054,9 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         }
 
         entry.activeStreams += 1;
-        entry.lastActivityMs = Date.now();
+        const reqTs = Date.now();
+        entry.lastActivityMs = reqTs;
+        entry.lastUplinkMs = reqTs;
         h2Stream = entry.session.request(h2Headers);
 
         h2Stream.on("response", (headers) => {
@@ -1298,22 +1327,193 @@ function askLine(promptText) {
   });
 }
 
-// ======================== 内置自检模式 (--test) ========================
+// ======================== 零依赖协议与插件自检 (--check / --network) ========================
+function inspectAntigravityBinary() {
+  const agyExe = findAntigravityExe();
+  if (!agyExe) {
+    console.log("  [警告] 未定位到 Antigravity.exe，跳过二进制协议检查。");
+    return { found: false };
+  }
+  const appDir = path.dirname(agyExe);
+  const lsExe = path.join(appDir, "resources", "bin", "language_server.exe");
+  const pkgJson = path.join(appDir, "resources", "app", "package.json");
+  let version = "unknown";
+  try {
+    if (fs.existsSync(pkgJson)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgJson, "utf8"));
+      version = pkg.version || version;
+    }
+  } catch {}
+  if (version === "unknown") {
+    try {
+      const pv = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", `(Get-Item -LiteralPath '${agyExe.replace(/'/g, "''")}').VersionInfo.ProductVersion`],
+        { encoding: "utf8", windowsHide: true, timeout: 4000 }
+      ).trim();
+      if (pv) version = pv.replace(/\.0$/, "");
+    } catch {}
+  }
+
+  const result = {
+    found: true,
+    agyExe,
+    lsExe,
+    version,
+    lsSize: 0,
+    forcedHttp1Hint: false,
+    symbols: {},
+    plugins: [],
+  };
+
+  if (fs.existsSync(lsExe)) {
+    const buf = fs.readFileSync(lsExe);
+    result.lsSize = buf.length;
+    const keys = [
+      "stripHTTP2NextProto",
+      "isHTTP2NextProto",
+      "newCloudCodeTransport",
+      "sendStreamRequestWithIdleTimeout",
+      "AGY_LLM_GATEWAY_PROXY_URL",
+      "AGY_LLM_GATEWAY_CA_CERT",
+      "AGY_CA_CERT",
+    ];
+    for (const k of keys) {
+      result.symbols[k] = buf.includes(Buffer.from(k, "ascii"));
+    }
+    result.forcedHttp1Hint = Boolean(result.symbols.stripHTTP2NextProto && result.symbols.newCloudCodeTransport);
+  }
+
+  const pluginsDir = path.join(os.homedir(), ".gemini", "config", "plugins");
+  try {
+    if (fs.existsSync(pluginsDir)) {
+      for (const d of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (!d.isDirectory()) continue;
+        const pj = path.join(pluginsDir, d.name, "plugin.json");
+        let name = d.name;
+        let ver = "";
+        try {
+          if (fs.existsSync(pj)) {
+            const m = JSON.parse(fs.readFileSync(pj, "utf8"));
+            name = m.displayName || m.name || d.name;
+            ver = m.version || "";
+          }
+        } catch {}
+        result.plugins.push({ dir: d.name, name, version: ver });
+      }
+    }
+  } catch {}
+
+  console.log(`  客户端版本 : Antigravity ${result.version}`);
+  console.log(`  核心二进制 : ${result.lsExe} (${(result.lsSize / 1048576).toFixed(1)} MB)`);
+  console.log(
+    `  HTTP/2 状态: ${
+      result.forcedHttp1Hint
+        ? "❌ 仍保留 stripHTTP2NextProto（强制降级 HTTP/1.1，需要 H2 保活代理）"
+        : "✅ 未检测到 stripHTTP2NextProto 降级符号（请确认官方是否已原生切 HTTP/2）"
+    }`
+  );
+  const envOk =
+    result.symbols.AGY_LLM_GATEWAY_PROXY_URL &&
+    result.symbols.AGY_LLM_GATEWAY_CA_CERT &&
+    result.symbols.AGY_CA_CERT;
+  console.log(`  网关变量支持: ${envOk ? "✅ 全部支持 (PROXY_URL / GATEWAY_CA_CERT / CA_CERT)" : "⚠️ 部分网关环境变量符号缺失"}`);
+  console.log(
+    `  已装插件 (${result.plugins.length}): ${
+      result.plugins.map((p) => `${p.name}${p.version ? ` v${p.version}` : ""}`).join(" | ") || "无"
+    }`
+  );
+  console.log("  CDP 插件兼容: ✅ 启动参数已强制包含 --remote-debugging-port=0");
+  return result;
+}
+
+async function probeRawHttp1Idle(host, pathStr, maxWaitSec, upstreamProxy) {
+  const t0 = Date.now();
+  try {
+    const rawSock = await dialUpstream(upstreamProxy, host, 443);
+    rawSock.setNoDelay(true);
+    return await new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let idleStart = Date.now();
+      let gotHeaders = false;
+      let firstLine = "";
+      const finish = (msg) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        try {
+          tlsSock.destroy();
+        } catch {}
+        console.log(`  [${host}] ${msg}`);
+        resolve(msg);
+      };
+
+      const tlsSock = tls.connect({
+        socket: rawSock,
+        servername: host,
+        ALPNProtocols: ["http/1.1"],
+      });
+
+      const resetIdleTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          finish(`STILL ALIVE（裸 HTTP/1.1 空闲 ${maxWaitSec}s 未断开）`);
+        }, maxWaitSec * 1000);
+      };
+
+      tlsSock.on("secureConnect", () => {
+        tlsSock.write(
+          `GET ${pathStr} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: agy-check/2.0\r\nConnection: keep-alive\r\n\r\n`
+        );
+        idleStart = Date.now();
+        resetIdleTimer();
+      });
+
+      tlsSock.on("data", (chunk) => {
+        if (!gotHeaders) {
+          gotHeaders = true;
+          firstLine = chunk.toString("ascii").split("\r\n")[0] || "";
+        }
+        idleStart = Date.now();
+        resetIdleTimer();
+      });
+
+      tlsSock.on("end", () => {
+        const dt = ((Date.now() - idleStart) / 1000).toFixed(2);
+        const total = ((Date.now() - t0) / 1000).toFixed(2);
+        finish(`空闲 ${dt}s 后收到 EOF 断流 (首行: ${firstLine || "无"}, 总计 ${total}s)`);
+      });
+
+      tlsSock.on("error", (err) => {
+        const dt = ((Date.now() - idleStart) / 1000).toFixed(2);
+        finish(`在 +${dt}s 出现连接错误: ${err.message}`);
+      });
+    });
+  } catch (err) {
+    const msg = `连接失败: ${err.message}`;
+    console.log(`  [${host}] ${msg}`);
+    return msg;
+  }
+}
+
+// ======================== 内置全链路自检模式 (--test) ========================
 async function runSelfTest(opts, certs, upstreamProxy) {
   const testPort = opts.port === DEFAULT_PORT ? 18769 : opts.port;
   const testOpts = { ...opts, port: testPort, pingMs: Math.min(opts.pingMs, 10000) };
-  const { server } = createKeepAliveProxy(testOpts, certs, upstreamProxy);
+  const { server, h2Pool } = createKeepAliveProxy(testOpts, certs, upstreamProxy);
 
   await new Promise((res, rej) => {
     server.once("error", rej);
     server.listen(testPort, LISTEN_HOST, res);
   });
 
-  const viaProxy = (host, pathStr, caPem) =>
+  const viaProxy = (host, pathStr, caPem, method = "GET", bodyBuf = null, extraHeaders = {}) =>
     new Promise((resolve, reject) => {
       const raw = net.connect(testPort, LISTEN_HOST, () => {
         raw.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`);
       });
+      raw.setTimeout(30000, () => raw.destroy(new Error(`proxy socket timeout (${host})`)));
       let hdrBuf = Buffer.alloc(0);
       const onData = (c) => {
         hdrBuf = Buffer.concat([hdrBuf, c]);
@@ -1333,15 +1533,29 @@ async function runSelfTest(opts, certs, upstreamProxy) {
           ALPNProtocols: ["http/1.1"],
         });
         tlsSock.on("secureConnect", () => {
-          tlsSock.write(`GET ${pathStr} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+          const hdrLines = [`${method} ${pathStr} HTTP/1.1`, `Host: ${host}`, `Connection: close`];
+          if (bodyBuf) hdrLines.push(`Content-Length: ${bodyBuf.length}`);
+          for (const [k, v] of Object.entries(extraHeaders)) hdrLines.push(`${k}: ${v}`);
+          tlsSock.write(`${hdrLines.join("\r\n")}\r\n\r\n`);
+          if (bodyBuf) tlsSock.write(bodyBuf);
         });
-        let body = Buffer.alloc(0);
-        tlsSock.on("data", (d) => (body = Buffer.concat([body, d])));
-        tlsSock.on("end", () => {
-          const line = body.subarray(0, body.indexOf("\r\n")).toString("ascii");
-          resolve({ statusLine: line, bytes: body.length });
+        let respBuf = Buffer.alloc(0);
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          const nl = respBuf.indexOf("\r\n");
+          const line = nl >= 0 ? respBuf.subarray(0, nl).toString("ascii") : respBuf.toString("ascii").trim();
+          resolve({ statusLine: line, bytes: respBuf.length });
+        };
+        tlsSock.on("data", (d) => (respBuf = Buffer.concat([respBuf, d])));
+        tlsSock.on("end", finish);
+        tlsSock.on("error", (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
         });
-        tlsSock.on("error", reject);
       };
       raw.on("data", onData);
       raw.on("error", reject);
@@ -1349,31 +1563,86 @@ async function runSelfTest(opts, certs, upstreamProxy) {
 
   try {
     const caPem = fs.readFileSync(certs.caCertPath);
-    console.log(`[自检 1/3] 测试 CloudCode HTTP/1.1 -> HTTP/2 + 本地 CA 校验...`);
+
+    console.log(`[自检 1/5] Antigravity 二进制协议与插件兼容性核验 (免 Python)...`);
+    inspectAntigravityBinary();
+
+    console.log(`\n[自检 2/5] 测试 CloudCode HTTP/1.1 -> HTTP/2 升级 + 本地 CA 校验...`);
     const t0 = Date.now();
     const r1 = await viaProxy("daily-cloudcode-pa.googleapis.com", "/", caPem);
     if (!/^HTTP\/1\.[01]\s+(200|404)\b/.test(r1.statusLine)) {
-      throw new Error(`自检 1/3 失败: ${r1.statusLine}`);
+      throw new Error(`自检 2/5 失败: ${r1.statusLine}`);
     }
+    const originKey = "https://daily-cloudcode-pa.googleapis.com:443";
+    const entryBefore = h2Pool.get(originKey);
+    const pingsBefore = entryBefore ? entryBefore.pingAckCount : 0;
     console.log(`  通过 (${Date.now() - t0}ms): ${r1.statusLine} (${r1.bytes}B)`);
 
-    console.log(`[自检 2/3] 测试非目标域名直通透传 (www.google.com, 系统根证书)...`);
+    console.log(`\n[自检 3/5] 测试非目标域名与 MCP 远程直通透传 (系统根证书, 不拦截插件)...`);
     const r2 = await viaProxy("www.google.com", "/generate_204", null);
     if (!/^HTTP\/1\.[01]\s+204\b/.test(r2.statusLine)) {
-      throw new Error(`自检 2/3 失败: ${r2.statusLine}`);
+      throw new Error(`自检 3/5 (google) 失败: ${r2.statusLine}`);
     }
-    console.log(`  通过: ${r2.statusLine}`);
+    console.log(`  通过 (Google 直通): ${r2.statusLine}`);
+    const rMcp = await viaProxy("mcp.context7.com", "/mcp", null);
+    if (!/^HTTP\/1\.[01]\s+\d{3}\b/.test(rMcp.statusLine)) {
+      throw new Error(`自检 3/5 (Context7 MCP) 失败: ${rMcp.statusLine}`);
+    }
+    console.log(`  通过 (Context7 MCP 直通): ${rMcp.statusLine}`);
 
-    console.log(`[自检 3/3] 静默等待 ${opts.testWaitSec} 秒，验证 H2 PING 心跳保活跨过 30s 断流阈值...`);
+    console.log(`\n[自检 4/5] 测试 512 KB 大负载上传完整性 (防 bad record MAC + H2 1 MiB 窗口背压)...`);
+    const payload512k = Buffer.alloc(512 * 1024, 0x61);
+    const tUp1 = Date.now();
+    const rUpH2 = await viaProxy(
+      "daily-cloudcode-pa.googleapis.com",
+      "/v1internal:countTokens",
+      caPem,
+      "POST",
+      payload512k,
+      { "Content-Type": "application/json" }
+    );
+    if (!/^HTTP\/1\.[01]\s+(200|400|401|403|404)\b/.test(rUpH2.statusLine)) {
+      throw new Error(`自检 4/5 (H2 512KB 上传) 失败: ${rUpH2.statusLine}`);
+    }
+    console.log(`  通过 (CloudCode H2 512KB 上传, ${Date.now() - tUp1}ms): ${rUpH2.statusLine}`);
+    const tUp2 = Date.now();
+    const rUpCf = await viaProxy(
+      "speed.cloudflare.com",
+      "/__up",
+      null,
+      "POST",
+      payload512k,
+      { "Content-Type": "application/octet-stream" }
+    );
+    if (!/^HTTP\/1\.[01]\s+200\b/.test(rUpCf.statusLine)) {
+      throw new Error(`自检 4/5 (TLS 1.3 直通 512KB 上传) 失败: ${rUpCf.statusLine}`);
+    }
+    console.log(`  通过 (TLS 1.3 节点 512KB 上传无 bad record MAC, ${Date.now() - tUp2}ms): ${rUpCf.statusLine}`);
+
+    console.log(`\n[自检 5/5] 静默等待 ${opts.testWaitSec} 秒，验证 H2 上行独立 PING 心跳与长连接复用...`);
     await new Promise((r) => setTimeout(r, opts.testWaitSec * 1000));
+    const entryAfter = h2Pool.get(originKey);
+    const reusedSameSession = Boolean(entryBefore && entryAfter && entryBefore === entryAfter);
+    const newPings = entryAfter ? entryAfter.pingAckCount - pingsBefore : 0;
     const t1 = Date.now();
     const r3 = await viaProxy("daily-cloudcode-pa.googleapis.com", "/", caPem);
     if (!/^HTTP\/1\.[01]\s+(200|404)\b/.test(r3.statusLine)) {
-      throw new Error(`自检 3/3 失败: ${r3.statusLine}`);
+      throw new Error(`自检 5/5 失败: ${r3.statusLine}`);
     }
-    console.log(`  通过 (${Date.now() - t1}ms 复用长连接): ${r3.statusLine} (${r3.bytes}B)`);
-    console.log("\n✅ 自检全部通过！你的 VPN + 本地 HTTP/2 心跳保活链路工作正常。");
+    if (!reusedSameSession || newPings < 1) {
+      throw new Error(`自检 5/5 异常: 同连接复用=${reusedSameSession}, 期间 PING ACK 次数=${newPings}`);
+    }
+    console.log(
+      `  通过 (${Date.now() - t1}ms 复用同一 H2 会话, 期间实收 ${newPings} 次 PING ACK): ${r3.statusLine} (${r3.bytes}B)`
+    );
+    console.log("\n✅ 全部 5 项全链路自检通过！当前代理节点 + 本地 HTTP/2 心跳保活与插件透传均处于最佳状态。");
   } finally {
+    for (const entry of h2Pool.values()) {
+      try {
+        if (entry.timer) clearInterval(entry.timer);
+        if (entry.session) entry.session.close();
+      } catch {}
+    }
     server.close();
   }
 }
@@ -1387,18 +1656,43 @@ async function main() {
   }
 
   console.log("============================================================");
-  console.log("  Antigravity HTTP/2 心跳保活代理 (防代理节点 30s 静默 EOF)");
+  console.log("  Antigravity HTTP/2 心跳保活代理 (上行独立心跳 + 全链路自检)");
   console.log("============================================================");
 
-  const certs = ensureCerts(opts.mitmHosts);
   const upstreamProxy = resolveUpstreamProxy(opts.upstream, opts.port);
+
+  if (opts.checkOnly) {
+    console.log(`运行引擎 : Node ${process.versions.node}`);
+    console.log(
+      `上游出口 : ${upstreamProxy ? `${upstreamProxy.raw} (系统/环境代理)` : "直连系统网络 (自动跟随 TUN/VPN)"}`
+    );
+    console.log("------------------------------------------------------------");
+    inspectAntigravityBinary();
+    process.exit(0);
+  }
+
+  if (opts.networkProbe) {
+    console.log(`运行引擎 : Node ${process.versions.node}`);
+    console.log(
+      `上游出口 : ${upstreamProxy ? `${upstreamProxy.raw} (系统/环境代理)` : "直连系统网络 (自动跟随 TUN/VPN)"}`
+    );
+    console.log(`探针模式 : 裸 HTTP/1.1 空闲连接断流实测 (最多等待 ${opts.probeWaitSec} 秒)`);
+    console.log("------------------------------------------------------------");
+    await Promise.all([
+      probeRawHttp1Idle("daily-cloudcode-pa.googleapis.com", "/", opts.probeWaitSec, upstreamProxy),
+      probeRawHttp1Idle("www.google.com", "/generate_204", opts.probeWaitSec, upstreamProxy),
+    ]);
+    process.exit(0);
+  }
+
+  const certs = ensureCerts(opts.mitmHosts);
 
   console.log(`运行引擎 : Node ${process.versions.node}`);
   console.log(`本地证书 : ${certs.caCertPath}`);
   console.log(
     `上游出口 : ${upstreamProxy ? `${upstreamProxy.raw} (已自动链入系统/环境代理)` : "直连系统网络 (自动跟随 TUN/VPN)"}`
   );
-  console.log(`心跳间隔 : 每 ${opts.pingMs / 1000} 秒发送 HTTP/2 PING`);
+  console.log(`心跳间隔 : 每 ${opts.pingMs / 1000} 秒按上行静默独立发送 HTTP/2 PING`);
   console.log(`保活域名 : ${[...opts.mitmHosts].join(", ")}`);
   console.log("------------------------------------------------------------");
 

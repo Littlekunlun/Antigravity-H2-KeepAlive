@@ -8,7 +8,19 @@
 
 - **原作者**：B站UP主 **这可是bbt啊**
 - **原视频教程**：https://www.bilibili.com/video/BV1BjCMz1ESk/
-- **参考上游仓库**：[ysjhkmj/Antigravity-H2-KeepAlive](https://github.com/ysjhkmj/Antigravity-H2-KeepAlive)
+- **直接上游仓库**：[xiaoxi2760/Antigravity-H2-KeepAlive](https://github.com/xiaoxi2760/Antigravity-H2-KeepAlive)
+- **参考仓库**：[ysjhkmj/Antigravity-H2-KeepAlive](https://github.com/ysjhkmj/Antigravity-H2-KeepAlive)、[mengyunyao/Antigravity-H2-KeepAlive](https://github.com/mengyunyao/Antigravity-H2-KeepAlive)、[qianlian-mozi/antigravity-h2-keepalive](https://github.com/qianlian-mozi/antigravity-h2-keepalive)
+
+### 本 Fork 二创增强（基于 `xiaoxi2760/Antigravity-H2-KeepAlive`）
+
+在完整保留上游无黑框托盘、WPF 控制面板、`--remote-debugging-port=0` 插件兼容与大上下文防误杀机制的基础上，本仓库新增：
+1. **上行独立计时心跳（`lastUplinkMs`）**：独立追踪上行方向静默时长，避免模型持续吐字（>60s）期间下行 SSE 数据不断刷新计时器而“饿死”上行 `H2 PING`，同时在大上下文上传期间不重复误触发。
+2. **上游 HTTP CONNECT 防竞态**：`dialViaHttpConnect` 完成隧道握手移交 TLS 前先 `sock.pause()`，避免首包竞争。
+3. **免 Python 零依赖全套自检**：将协议静态检查与网络空闲断流探针全部原生内置到 Node.js（无需安装 Python / `pefile` / `capstone`）：
+   - `--check`：自动读取 `Antigravity.exe` 版本号，检测 `language_server.exe` 是否仍保留 `stripHTTP2NextProto` 强制降级及 3 个网关环境变量支持，并核查已装插件与 CDP 兼容状态；
+   - `--network [--wait 75]`：裸 HTTP/1.1 空闲连接断流实测探针，量化当前代理节点何时掐断空闲连接；
+   - `--test [--test-wait 70]`：升级为 **5 项全链路自检**（二进制协议核验 + CloudCode H2 升级 + Google/Context7 MCP 直通透传 + **512 KB 双路上传防 `bad record MAC` 检测** + 跨断流阈值真实 `PING ACK` 计数与同会话复用断言）；
+   - 新增一键双击自检入口 [`一键全面自检.cmd`](一键全面自检.cmd)（默认 70 秒跨 60 秒断流墙实测）。
 
 本项目的核心协议排查思路、二进制诊断脚本（[`check_antigravity_http2.py`](check_antigravity_http2.py)）与 Windows 单文件 HTTP/2 保活代理核心（[`Antigravity_H2_KeepAlive.cmd`](Antigravity_H2_KeepAlive.cmd)）源自原作者 **这可是bbt啊**，README 结构与技术说明参考了 [ysjhkmj/Antigravity-H2-KeepAlive](https://github.com/ysjhkmj/Antigravity-H2-KeepAlive)。
 
@@ -48,7 +60,8 @@
 | :--- | :--- |
 | [`Antigravity_H2_KeepAlive_托盘版.vbs`](Antigravity_H2_KeepAlive_托盘版.vbs) | **日常推荐入口（无黑框）**：后台启动托盘保活代理并自动拉起 Antigravity；若已运行则智能唤起 Antigravity 或控制台面板 |
 | [`打开控制面板.vbs`](打开控制面板.vbs) | **直接打开面板入口（无黑框）**：打开控制台窗口查看监控/日志/插件状态，不会重启当前正在运行的 Antigravity |
-| [`Antigravity_H2_KeepAlive.cmd`](Antigravity_H2_KeepAlive.cmd) | 核心单文件零依赖代理（可独立双击或命令行 `--test` / `--help` 使用；内置 Node 优先，自动回退 Antigravity Electron） |
+| [`一键全面自检.cmd`](一键全面自检.cmd) | **免 Python 一键体检入口**：双击运行 5 项全链路 70 秒跨断流实测（二进制协议 / H2 升级 / MCP 透传 / 512 KB 上传 / PING 复用） |
+| [`Antigravity_H2_KeepAlive.cmd`](Antigravity_H2_KeepAlive.cmd) | 核心单文件零依赖代理（支持 `--check` / `--network` / `--test` / `--help`；内置 Node 优先，自动回退 Antigravity Electron） |
 | [`tray/keepalive-tray.ps1`](tray/keepalive-tray.ps1) | Windows 托盘与原生 WPF 控制面板主逻辑（支持单实例唤醒、旧代理实时监控接管、开机自启、快捷方式生成） |
 | [`tray/panel.xaml`](tray/panel.xaml) | 控制面板 WPF 界面定义（5 套动态配色资源 + 概览/插件/日志三标签页） |
 | [`tray/run-keepalive-node.cjs`](tray/run-keepalive-node.cjs) | 后台 Node 运行包装器（日志轮转 + `--state-file` 实时遥测快照导出） |
@@ -65,17 +78,33 @@
 2. 日常直接点击桌面快捷方式启动 Antigravity（会自动带 `--remote-debugging-port=0` 与保活网关参数，关闭控制台窗口仅最小化到托盘）。
 3. **注意事项**：若使用第三方插件自带的“独立代理 / 免 TUN 自动重启”功能，建议关闭插件侧的重复代理接管，避免与本工具的 `18765` 端口和环境变量注入发生冲突。
 
-### 2. 命令行与自检（`--test`）
+### 2. 命令行与免 Python 零依赖自检（`--check` / `--network` / `--test`）
 
 ```bat
-:: 运行内置三项连通性与 40 秒 PING 保活自检
-Antigravity_H2_KeepAlive.cmd --test
+:: 一键运行 5 项全链路 70 秒跨断流自检（也可直接双击 一键全面自检.cmd）
+Antigravity_H2_KeepAlive.cmd --test --test-wait 70
+
+:: 仅做二进制协议与插件静态核验（Antigravity 更新后快速检查是否仍强制 HTTP/1.1）
+Antigravity_H2_KeepAlive.cmd --check
+
+:: 裸 HTTP/1.1 空闲连接断流实测探针（量化当前代理节点何时 EOF）
+Antigravity_H2_KeepAlive.cmd --network --wait 75
 
 :: 仅启动代理不拉起客户端，并自定义端口/心跳间隔
-Antigravity_H2_KeepAlive.cmd --no-launch --port 18765 --ping 10 --upstream http://127.0.0.1:7897
+Antigravity_H2_KeepAlive.cmd --no-launch --port 18765 --ping 10 --upstream http://127.0.0.1:7893
 
 :: 查看全部参数说明
 Antigravity_H2_KeepAlive.cmd --help
+```
+
+### 3. 同步上游更新（Fork 维护工作流）
+
+本仓库以 `xiaoxi2760/Antigravity-H2-KeepAlive` 作为 `upstream` 上游维护，日常拉取上游更新命令：
+
+```bash
+git fetch upstream
+git merge upstream/main
+git push origin main
 ```
 
 ### 3. 二进制与网络探针诊断（可选）
