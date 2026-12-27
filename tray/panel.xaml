@@ -326,7 +326,7 @@
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
 
-          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <DockPanel VerticalAlignment="Center" Margin="0,0,10,0">
             <Border Background="{DynamicResource BgCardAltBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}"
                     BorderThickness="1" CornerRadius="9" Padding="3">
               <StackPanel Orientation="Horizontal">
@@ -342,8 +342,9 @@
               </StackPanel>
             </Border>
             <TextBlock x:Name="HeroToast" Text="" Foreground="{DynamicResource AccentBrush}" FontSize="12"
-                       VerticalAlignment="Center" Margin="14,0,0,0"/>
-          </StackPanel>
+                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                       VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </DockPanel>
 
           <!-- Theme Switcher Pill -->
           <Border Grid.Column="1" Background="{DynamicResource BgCardAltBrush}"
