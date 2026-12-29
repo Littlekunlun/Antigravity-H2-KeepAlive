@@ -4,6 +4,18 @@ chcp 65001 >nul
 title Antigravity HTTP/2 心跳保活代理 (防30秒静默EOF断流)
 
 set "SELF=%~f0"
+set "H2_SKIP_PAUSE="
+:scan_options
+if "%~1"=="" goto options_done
+if /i "%~1"=="--test" set "H2_SKIP_PAUSE=1"
+if /i "%~1"=="--check" set "H2_SKIP_PAUSE=1"
+if /i "%~1"=="--network" set "H2_SKIP_PAUSE=1"
+if /i "%~1"=="--help" set "H2_SKIP_PAUSE=1"
+if /i "%~1"=="-h" set "H2_SKIP_PAUSE=1"
+if /i "%~1"=="/?" set "H2_SKIP_PAUSE=1"
+shift /1
+goto scan_options
+:options_done
 set "NODE_BIN="
 set "USE_ELECTRON_NODE="
 if defined ANTIGRAVITY_EXE set "ANTIGRAVITY_EXE=%ANTIGRAVITY_EXE:"=%"
@@ -55,7 +67,7 @@ if %ERRORLEVEL%==0 (
 if not defined NODE_BIN (
     echo [错误] 未找到 node.exe，也未能自动定位 Antigravity.exe。
     echo 请安装 Node.js，或设置环境变量 ANTIGRAVITY_EXE 指向 Antigravity.exe 后重试。
-    pause
+    if not defined H2_SKIP_PAUSE pause
     exit /b 1
 )
 
@@ -64,7 +76,7 @@ if defined USE_ELECTRON_NODE set "ELECTRON_RUN_AS_NODE=1"
 "%NODE_BIN%" -e "const fs=require('fs'),path=require('path'),vm=require('vm'),p=process.argv[1],src=fs.readFileSync(p,'utf8'),m='\n//@@'+'NODE_JS_START@@',i=src.indexOf(m);if(i<0)throw new Error('marker missing');vm.runInThisContext('(function(require,__filename,__dirname){'+src.slice(i+m.length)+'\n})',{filename:p})(require,p,path.dirname(p));" "%SELF%" %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
-    if /i not "%~1"=="--test" if /i not "%~1"=="--check" if /i not "%~1"=="--network" if /i not "%~1"=="--help" (
+    if not defined H2_SKIP_PAUSE (
         echo.
         echo [退出码 %RC%] 按任意键关闭窗口...
         pause >nul
@@ -930,11 +942,13 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     let h2Stream = null;
     let activeEntry = null;
     let headersSent = false;
+    let cancelled = false;
     let finished = false;
 
     const releaseStream = () => {
-      if (!finished && activeEntry) {
+      if (!finished) {
         finished = true;
+        if (!activeEntry) return;
         activeEntry.activeStreams = Math.max(0, activeEntry.activeStreams - 1);
         activeEntry.lastStreamEndMs = Date.now();
         if (activeEntry.draining && activeEntry.activeStreams === 0) {
@@ -979,6 +993,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     };
 
     clientReq.on("data", (chunk) => {
+      if (cancelled) return;
       if (activeEntry) {
         const ts = Date.now();
         activeEntry.lastActivityMs = ts;
@@ -998,6 +1013,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
       }
     });
     clientReq.on("end", () => {
+      if (cancelled) return;
       reqEnded = true;
       if (activeEntry) {
         const ts = Date.now();
@@ -1009,6 +1025,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
       }
     });
     clientReq.on("aborted", () => {
+      cancelled = true;
       releaseStream();
       if (h2Stream) {
         try {
@@ -1017,6 +1034,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
       }
     });
     clientReq.on("error", (err) => {
+      cancelled = true;
       releaseStream();
       if (h2Stream) {
         try {
@@ -1026,6 +1044,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     });
     clientRes.on("close", () => {
       if (!clientRes.writableFinished) {
+        cancelled = true;
         releaseStream();
         if (h2Stream) {
           try {
@@ -1038,6 +1057,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
     (async () => {
       try {
         const entry = await getH2Session(targetHost, targetPort);
+        if (cancelled || clientRes.destroyed) return;
         activeEntry = entry;
 
         const h2Headers = {
@@ -1058,6 +1078,27 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         entry.lastActivityMs = reqTs;
         entry.lastUplinkMs = reqTs;
         h2Stream = entry.session.request(h2Headers);
+
+        const retireIfThrottled = (err) => {
+          const throttled = h2Stream.rstCode === http2.constants.NGHTTP2_ENHANCE_YOUR_CALM
+            || String((err && err.message) || "").includes("NGHTTP2_ENHANCE_YOUR_CALM");
+          if (!throttled || h2Pool.get(entry.origin) !== entry) return;
+          entry.draining = true;
+          h2Pool.delete(entry.origin);
+          log(`[H2] 触发流限流 (ENHANCE_YOUR_CALM)，新请求将切换至新连接 ${entry.origin}`);
+          if (entry.activeStreams === 0) {
+            try { entry.session.close(); } catch {}
+            cleanupEntry(entry);
+          }
+        };
+
+        h2Stream.on("close", () => {
+          retireIfThrottled();
+          if (finished) return;
+          cancelled = true;
+          releaseStream();
+          if (!clientRes.destroyed) clientRes.destroy();
+        });
 
         h2Stream.on("response", (headers) => {
           const nowTs = Date.now();
@@ -1092,6 +1133,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         });
 
         h2Stream.on("end", () => {
+          if (cancelled || finished || h2Stream.rstCode) return;
           const nowTs = Date.now();
           entry.lastActivityMs = nowTs;
           entry.lastRxMs = nowTs;
@@ -1101,13 +1143,10 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
         });
 
         h2Stream.on("error", (err) => {
+          cancelled = true;
           const errMsg = String(err && err.message ? err.message : err);
           log(`[ERR] H2流异常 ${targetHost}${reqPath.slice(0, 60)}: ${errMsg}`);
-          if (errMsg.includes("NGHTTP2_ENHANCE_YOUR_CALM") && activeEntry && h2Pool.get(activeEntry.origin) === activeEntry) {
-            activeEntry.draining = true;
-            h2Pool.delete(activeEntry.origin);
-            log(`[H2] 触发流限流 (ENHANCE_YOUR_CALM)，新请求将切换至新连接 ${activeEntry.origin}`);
-          }
+          retireIfThrottled(err);
           releaseStream();
           if (!headersSent && !clientRes.headersSent) {
             clientRes.writeHead(502, { "content-type": "text/plain" });
@@ -1119,6 +1158,7 @@ function createKeepAliveProxy(opts, certs, upstreamProxy) {
 
         flushEarlyAndResume();
       } catch (err) {
+        cancelled = true;
         releaseStream();
         log(`[ERR] 上游连接失败 ${targetHost}:${targetPort}: ${err.message}`);
         if (!clientRes.headersSent) {
